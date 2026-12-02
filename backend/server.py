@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument as _ReturnDocument
-import os, re, uuid, asyncio, hashlib, secrets, time, html as _html
+import os, re, uuid, asyncio, hashlib, json, secrets, time, html as _html
 from fastapi.responses import JSONResponse
 import jwt as _jwt
 from pathlib import Path
@@ -23,7 +23,6 @@ from carrier_routes import carrier_route_history
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
@@ -6832,6 +6831,7 @@ class ReconciliationRequest(BaseModel):
     quarter: Optional[int] = None
     date_from: Optional[str] = None
     date_to: Optional[str] = None
+    preview_revision: Optional[str] = None
 
 
 def _quarter_dates(year: int, quarter: int):
@@ -7067,38 +7067,39 @@ def _order_before_period_filter(date_from: str) -> dict:
     ]}
 
 
-def _client_act_orders(client_id: str, name: str) -> dict:
-    match = [{"client_id": client_id}]
+def _act_orders(side: str, party_id: str, name: str) -> dict:
+    id_field = f"{side}_id"
+    match = [{id_field: party_id}]
     if name:
-        match.append({"client_id": {"$in": [None, ""]}, "client_name": name})
+        match.append({id_field: {"$in": [None, ""]}, f"{side}_name": name})
     return {
         "$or": match,
         "deleted": {"$ne": True},
         "status": {"$ne": "cancelled"},
-        "client_cash": {"$ne": True},
+        f"{side}_cash": {"$ne": True},
     }
 
 
-def _client_act_payment_key(payment: dict) -> tuple[str, str]:
+def _act_payment_key(payment: dict) -> tuple[str, str]:
     number = str(payment.get("pp_number") or "").strip().removeprefix("№").strip()
     return str(payment.get("pp_date") or "")[:10], number.casefold()
 
 
-async def _client_act_payments(client_id: str, name: str) -> list:
+async def _act_payments(side: str, party_id: str, name: str) -> list:
     orders = db.orders.find({
         "$and": [
-            _client_act_orders(client_id, name),
-            {"$or": [{"client_payments.0": {"$exists": True}}, {"client_paid": True}]},
+            _act_orders(side, party_id, name),
+            {"$or": [{f"{side}_payments.0": {"$exists": True}}, {f"{side}_paid": True}]},
         ],
     }, {
-        "_id": 0, "id": 1, "order_number": 1, "client_payments": 1,
-        "client_paid": 1, "client_pp_number": 1, "client_pp_date": 1,
-        "client_paid_date": 1, "client_rate": 1,
+        "_id": 0, "id": 1, "order_number": 1, f"{side}_payments": 1,
+        f"{side}_paid": 1, f"{side}_pp_number": 1, f"{side}_pp_date": 1,
+        f"{side}_paid_date": 1, f"{side}_rate": 1,
     })
     grouped = {}
     async for order in orders:
-        for payment in _get_payments(order, "client"):
-            date, number = _client_act_payment_key(payment)
+        for payment in _get_payments(order, side):
+            date, number = _act_payment_key(payment)
             if not number or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
                 continue
             entry = grouped.setdefault((date, number), {
@@ -7107,29 +7108,42 @@ async def _client_act_payments(client_id: str, name: str) -> list:
                 "pp_number": str(payment["pp_number"]).strip().removeprefix("№").strip(),
                 "amount": 0.0,
                 "source": "order",
-                "order_numbers": set(),
+                "order_allocations": {},
             })
-            entry["amount"] += float(payment.get("amount") or 0)
-            if order.get("order_number"):
-                entry["order_numbers"].add(str(order["order_number"]))
+            amount = float(payment.get("amount") or 0)
+            entry["amount"] += amount
+            order_id = order.get("id")
+            if not order_id:
+                continue
+            allocation = entry["order_allocations"].setdefault(order_id, {
+                "order_id": order_id, "order_number": str(order.get("order_number") or ""), "amount": 0.0,
+            })
+            allocation["amount"] += amount
 
     # Явная запись в журнале задаёт полную сумму поручения, включая аванс
     # или часть, которую ещё не разнесли по заявкам.
-    manual = db.client_pp_ledger.find({"client_id": client_id}, {"_id": 0}).sort([("created_at", 1), ("id", 1)])
+    manual = db[f"{side}_pp_ledger"].find({f"{side}_id": party_id}, {"_id": 0}).sort([("created_at", 1), ("id", 1)])
     async for entry in manual:
-        key = _client_act_payment_key(entry)
+        key = _act_payment_key(entry)
         previous = grouped.get(key, {})
         grouped[key] = {
             **entry,
             "pp_number": str(entry.get("pp_number") or "").strip().removeprefix("№").strip(),
             "source": "manual",
-            "order_numbers": previous.get("order_numbers", ()),
+            "order_allocations": previous.get("order_allocations", {}),
         }
 
-    return [
-        {**entry, "amount": round(float(entry.get("amount") or 0), 2), "order_numbers": sorted(entry["order_numbers"])}
-        for _, entry in sorted(grouped.items())
-    ]
+    entries = []
+    for _, entry in sorted(grouped.items()):
+        allocations = entry.pop("order_allocations")
+        ordered = sorted(allocations.values(), key=lambda row: (row["order_number"], row["order_id"]))
+        entries.append({
+            **entry,
+            "amount": round(float(entry.get("amount") or 0), 2),
+            "order_numbers": sorted({row["order_number"] for row in ordered if row["order_number"]}),
+            "order_allocations": [{**row, "amount": round(row["amount"], 2)} for row in ordered],
+        })
+    return entries
 
 
 @api_router.get("/client_pp_ledger/{client_id}")
@@ -7137,7 +7151,7 @@ async def get_client_pp_ledger(client_id: str):
     client = await db.clients.find_one({"id": client_id, "deleted": {"$ne": True}}, {"_id": 0, "name": 1})
     if not client:
         raise HTTPException(404, "Клиент не найден")
-    return {"entries": await _client_act_payments(client_id, client.get("name", ""))}
+    return {"entries": await _act_payments("client", client_id, client.get("name", ""))}
 
 
 class PPLedgerEntry(BaseModel):
@@ -7174,10 +7188,11 @@ async def delete_client_pp_entry(client_id: str, entry_id: str):
 
 @api_router.get("/carrier_pp_ledger/{carrier_id}")
 async def get_carrier_pp_ledger(carrier_id: str):
-    entries = await db.carrier_pp_ledger.find(
-        {"carrier_id": carrier_id}, {"_id": 0}
-    ).sort("pp_date", 1).to_list(1000)
-    return {"entries": entries}
+    carrier = await db.carriers.find_one({"id": carrier_id, "deleted": {"$ne": True}}, {"_id": 0, "name": 1, "company_name": 1})
+    if not carrier:
+        raise HTTPException(404, "Перевозчик не найден")
+    name = carrier.get("company_name") or carrier.get("name", "")
+    return {"entries": await _act_payments("carrier", carrier_id, name)}
 
 
 @api_router.post("/carrier_pp_ledger/{carrier_id}")
@@ -7206,8 +7221,7 @@ async def delete_carrier_pp_entry(carrier_id: str, entry_id: str):
     return {"ok": True, "deleted": result.deleted_count}
 
 
-@api_router.post("/reconciliation/generate")
-async def generate_reconciliation(payload: ReconciliationRequest):
+async def _build_reconciliation(payload: ReconciliationRequest) -> tuple[dict, list]:
     now = datetime.now(timezone.utc)
 
     # Period → date_from / date_to
@@ -7241,86 +7255,44 @@ async def generate_reconciliation(payload: ReconciliationRequest):
         except Exception:
             return str(d)[:10] if d else ""
 
-    if payload.type == "client":
-        cp_doc = await db.clients.find_one({"id": cid, "deleted": {"$ne": True}}, {"_id": 0})
-        if not cp_doc:
-            raise HTTPException(404, "Клиент не найден")
-        cp_name = payload.counterparty_name or cp_doc.get("name", "")
+    side = payload.type
+    if side == "client":
+        collection, missing = db.clients, "Клиент не найден"
+    elif side == "carrier":
+        collection, missing = db.carriers, "Перевозчик не найден"
+    else:
+        raise HTTPException(400, "Выберите клиента или перевозчика")
+    counterparty = await collection.find_one({"id": cid, "deleted": {"$ne": True}}, {"_id": 0})
+    if not counterparty:
+        raise HTTPException(404, missing)
+    name = (counterparty.get("company_name") if side == "carrier" else "") or counterparty.get("name", "")
+    cp_name = payload.counterparty_name or name
 
-        name = cp_doc.get("name", "")
-        client_orders = _client_act_orders(cid, name)
-        orders = await db.orders.find({
-            "$and": [client_orders, _order_in_period_filter(date_from, date_to)],
-        }).sort("load_date", 1).to_list(10000)
-        orders_before = await db.orders.find({
-            "$and": [client_orders, _order_before_period_filter(date_from)],
-        }, {"_id": 0, "client_rate": 1}).to_list(10000)
+    counterparty_orders = _act_orders(side, cid, name)
+    rate_field = f"{side}_rate"
+    orders = await db.orders.find({
+        "$and": [counterparty_orders, _order_in_period_filter(date_from, date_to)],
+    }, {"_id": 0, "id": 1, "load_date": 1, "order_number": 1, rate_field: 1}).sort([("load_date", 1), ("id", 1)]).to_list(10000)
+    orders_before = await db.orders.find({
+        "$and": [counterparty_orders, _order_before_period_filter(date_from)],
+    }, {"_id": 0, rate_field: 1}).to_list(10000)
 
-        payments = await _client_act_payments(cid, name)
-        paid_before = sum(e["amount"] for e in payments if e.get("pp_date") and e["pp_date"][:10] < date_from)
-        opening_balance = sum(float(o.get("client_rate") or 0) for o in orders_before) - paid_before
+    payments = await _act_payments(side, cid, name)
+    paid_before = sum(e["amount"] for e in payments if e.get("pp_date") and e["pp_date"][:10] < date_from)
+    opening_balance = sum(float(o.get(rate_field) or 0) for o in orders_before) - paid_before
 
-        ledger_entries = [e for e in payments if date_from <= (e.get("pp_date") or "")[:10] <= date_to]
-        left_rows = [
-            {"date": _fmt(e.get("pp_date")), "doc": f"ПП № {e.get('pp_number', '')}", "sum": f"{float(e.get('amount') or 0):.2f}"}
-            for e in ledger_entries
-        ]
-        total_paid = sum(float(e.get("amount") or 0) for e in ledger_entries)
-
-        right_rows = [
-            {"date": _fmt(o.get("load_date")), "doc": o.get("order_number", ""),
-             "sum": f"{float(o.get('client_rate') or 0):.2f}"}
-            for o in orders
-        ]
-        total_charged = sum(float(o.get("client_rate") or 0) for o in orders)
-
-    else:  # carrier
-        cp_doc = await db.carriers.find_one({"id": cid, "deleted": {"$ne": True}}, {"_id": 0})
-        if not cp_doc:
-            raise HTTPException(404, "Перевозчик не найден")
-        cp_name = payload.counterparty_name or cp_doc.get("company_name", cp_doc.get("name", ""))
-
-        # Заявки, оплаченные перевозчику наличными (carrier_cash), вне системы
-        # ПП-учёта — по ним никогда не будет записи в carrier_pp_ledger,
-        # поэтому в акт сверки (построенный на этом журнале) их не включаем,
-        # иначе они всегда будут висеть как "начислено, но не оплачено".
-        orders = await db.orders.find({
-            "$and": [{"$or": [{"carrier_id": cid}, {"carrier_name": cp_name}]}, _order_in_period_filter(date_from, date_to)],
-            "deleted": {"$ne": True}, "status": {"$ne": "cancelled"}, "carrier_cash": {"$ne": True},
-        }).sort("load_date", 1).to_list(10000)
-
-        orders_before = await db.orders.find({
-            "$and": [{"$or": [{"carrier_id": cid}, {"carrier_name": cp_name}]}, _order_before_period_filter(date_from)],
-            "deleted": {"$ne": True}, "status": {"$ne": "cancelled"}, "carrier_cash": {"$ne": True},
-        }, {"_id": 0, "id": 1, "carrier_rate": 1, "carrier_paid": 1}).to_list(10000)
-
-        # Наши оплаты перевозчику для акта сверки ведутся в отдельном,
-        # накапливаемом журнале carrier_pp_ledger — независимо от заявок,
-        # чтобы платежи не терялись/не задваивались при правках заявок
-        # (см. клиентскую ветку выше — тот же случай).
-        ledger_before = await db.carrier_pp_ledger.find({
-            "carrier_id": cid, "pp_date": {"$lt": date_from},
-        }, {"_id": 0}).to_list(10000)
-        paid_before = sum(float(e.get("amount") or 0) for e in ledger_before)
-        opening_balance = sum(float(o.get("carrier_rate") or 0) for o in orders_before) - paid_before
-
-        # Табличная шапка в шаблоне: левая колонка — под именем контрагента
-        # (его платежи, ПП и своя дата), правая — под нашим ИП (наши заявки).
-        ledger_entries = await db.carrier_pp_ledger.find({
-            "carrier_id": cid, "pp_date": {"$gte": date_from, "$lte": date_to},
-        }, {"_id": 0}).sort("pp_date", 1).to_list(10000)
-        left_rows = [
-            {"date": _fmt(e.get("pp_date")), "doc": f"ПП № {e.get('pp_number', '')}", "sum": f"{float(e.get('amount') or 0):.2f}"}
-            for e in ledger_entries
-        ]
-        total_paid = sum(float(e.get("amount") or 0) for e in ledger_entries)
-
-        right_rows = [
-            {"date": _fmt(o.get("load_date")), "doc": o.get("order_number", ""),
-             "sum": f"{float(o.get('carrier_rate') or 0):.2f}"}
-            for o in orders
-        ]
-        total_charged = sum(float(o.get("carrier_rate") or 0) for o in orders)
+    ledger_entries = [e for e in payments if date_from <= (e.get("pp_date") or "")[:10] <= date_to]
+    left_rows = [
+        {"date": _fmt(e.get("pp_date")), "doc": f"ПП № {e.get('pp_number', '')}", "sum": f"{e['amount']:.2f}"}
+        for e in ledger_entries
+    ]
+    total_paid = sum(e["amount"] for e in ledger_entries)
+    right_rows = [
+        {"date": _fmt(o.get("load_date")), "doc": o.get("order_number", ""),
+         "sum": f"{float(o.get(rate_field) or 0):.2f}"}
+        for o in orders
+    ]
+    total_charged = sum(float(o.get(rate_field) or 0) for o in orders)
 
     closing_balance = opening_balance + total_charged - total_paid
     # closing_balance > 0 значит "начислено больше, чем оплачено" — для клиента
@@ -7349,6 +7321,30 @@ async def generate_reconciliation(payload: ReconciliationRequest):
         "closing_balance":    round(closing_balance, 2),
         "balance_side_text":  f"в пользу {balance_side}",
     }
+
+    allocations = [entry.get("order_allocations", []) for entry in ledger_entries]
+    return result, allocations
+
+
+def _reconciliation_revision(result: dict, allocations: list) -> str:
+    snapshot = json.dumps([result, allocations], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
+
+
+@api_router.post("/reconciliation/preview")
+async def preview_reconciliation(payload: ReconciliationRequest):
+    result, allocations = await _build_reconciliation(payload)
+    return {**result, "payment_allocations": allocations, "revision": _reconciliation_revision(result, allocations)}
+
+
+@api_router.post("/reconciliation/generate")
+async def generate_reconciliation(payload: ReconciliationRequest):
+    result, allocations = await _build_reconciliation(payload)
+    if payload.preview_revision and payload.preview_revision != _reconciliation_revision(result, allocations):
+        raise HTTPException(409, "Данные акта изменились. Обновите предпросмотр.")
+    cid = payload.counterparty_id
+    cp_name = result["counterparty_name"]
+    period_label = result["period_label"]
 
     doc_url = None
     doc_error = None
