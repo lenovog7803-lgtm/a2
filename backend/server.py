@@ -7067,12 +7067,77 @@ def _order_before_period_filter(date_from: str) -> dict:
     ]}
 
 
+def _client_act_orders(client_id: str, name: str) -> dict:
+    match = [{"client_id": client_id}]
+    if name:
+        match.append({"client_id": {"$in": [None, ""]}, "client_name": name})
+    return {
+        "$or": match,
+        "deleted": {"$ne": True},
+        "status": {"$ne": "cancelled"},
+        "client_cash": {"$ne": True},
+    }
+
+
+def _client_act_payment_key(payment: dict) -> tuple[str, str]:
+    number = str(payment.get("pp_number") or "").strip().removeprefix("№").strip()
+    return str(payment.get("pp_date") or "")[:10], number.casefold()
+
+
+async def _client_act_payments(client_id: str, name: str) -> list:
+    orders = db.orders.find({
+        "$and": [
+            _client_act_orders(client_id, name),
+            {"$or": [{"client_payments.0": {"$exists": True}}, {"client_paid": True}]},
+        ],
+    }, {
+        "_id": 0, "id": 1, "order_number": 1, "client_payments": 1,
+        "client_paid": 1, "client_pp_number": 1, "client_pp_date": 1,
+        "client_paid_date": 1, "client_rate": 1,
+    })
+    grouped = {}
+    async for order in orders:
+        for payment in _get_payments(order, "client"):
+            date, number = _client_act_payment_key(payment)
+            if not number or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+                continue
+            entry = grouped.setdefault((date, number), {
+                "id": f"order-pp:{date}:{number}",
+                "pp_date": date,
+                "pp_number": str(payment["pp_number"]).strip().removeprefix("№").strip(),
+                "amount": 0.0,
+                "source": "order",
+                "order_numbers": set(),
+            })
+            entry["amount"] += float(payment.get("amount") or 0)
+            if order.get("order_number"):
+                entry["order_numbers"].add(str(order["order_number"]))
+
+    # Явная запись в журнале задаёт полную сумму поручения, включая аванс
+    # или часть, которую ещё не разнесли по заявкам.
+    manual = db.client_pp_ledger.find({"client_id": client_id}, {"_id": 0}).sort([("created_at", 1), ("id", 1)])
+    async for entry in manual:
+        key = _client_act_payment_key(entry)
+        previous = grouped.get(key, {})
+        grouped[key] = {
+            **entry,
+            "pp_number": str(entry.get("pp_number") or "").strip().removeprefix("№").strip(),
+            "source": "manual",
+            "order_numbers": previous.get("order_numbers", ()),
+        }
+
+    return [
+        {**entry, "amount": round(float(entry.get("amount") or 0), 2), "order_numbers": sorted(entry["order_numbers"])}
+        for _, entry in sorted(grouped.items())
+    ]
+
+
 @api_router.get("/client_pp_ledger/{client_id}")
 async def get_client_pp_ledger(client_id: str):
-    entries = await db.client_pp_ledger.find(
-        {"client_id": client_id}, {"_id": 0}
-    ).sort("pp_date", 1).to_list(1000)
-    return {"entries": entries}
+    client = await db.clients.find_one({"id": client_id, "deleted": {"$ne": True}}, {"_id": 0, "name": 1})
+    if not client:
+        raise HTTPException(404, "Клиент не найден")
+    return {"entries": await _client_act_payments(client_id, client.get("name", ""))}
 
 
 class PPLedgerEntry(BaseModel):
@@ -7182,34 +7247,20 @@ async def generate_reconciliation(payload: ReconciliationRequest):
             raise HTTPException(404, "Клиент не найден")
         cp_name = payload.counterparty_name or cp_doc.get("name", "")
 
-        # Заявки, оплаченные клиентом наличными (client_cash), вне системы
-        # ПП-учёта — по ним никогда не будет записи в client_pp_ledger,
-        # поэтому в акт сверки (построенный на этом журнале) их не включаем,
-        # иначе они всегда будут висеть как "начислено, но не оплачено".
+        name = cp_doc.get("name", "")
+        client_orders = _client_act_orders(cid, name)
         orders = await db.orders.find({
-            "$and": [{"$or": [{"client_id": cid}, {"client_name": cp_name}]}, _order_in_period_filter(date_from, date_to)],
-            "deleted": {"$ne": True}, "status": {"$ne": "cancelled"}, "client_cash": {"$ne": True},
+            "$and": [client_orders, _order_in_period_filter(date_from, date_to)],
         }).sort("load_date", 1).to_list(10000)
-
         orders_before = await db.orders.find({
-            "$and": [{"$or": [{"client_id": cid}, {"client_name": cp_name}]}, _order_before_period_filter(date_from)],
-            "deleted": {"$ne": True}, "status": {"$ne": "cancelled"}, "client_cash": {"$ne": True},
-        }, {"_id": 0, "id": 1, "client_rate": 1, "client_paid": 1}).to_list(10000)
+            "$and": [client_orders, _order_before_period_filter(date_from)],
+        }, {"_id": 0, "client_rate": 1}).to_list(10000)
 
-        # Оплаты клиента для акта сверки ведутся в отдельном, накапливаемом
-        # журнале client_pp_ledger — независимо от заявок и от payments_in,
-        # чтобы платежи не терялись/не задваивались при правках заявок.
-        ledger_before = await db.client_pp_ledger.find({
-            "client_id": cid, "pp_date": {"$lt": date_from},
-        }, {"_id": 0}).to_list(10000)
-        paid_before = sum(float(e.get("amount") or 0) for e in ledger_before)
+        payments = await _client_act_payments(cid, name)
+        paid_before = sum(e["amount"] for e in payments if e.get("pp_date") and e["pp_date"][:10] < date_from)
         opening_balance = sum(float(o.get("client_rate") or 0) for o in orders_before) - paid_before
 
-        # Табличная шапка в шаблоне: левая колонка — под именем контрагента
-        # (его платежи, ПП и своя дата), правая — под нашим ИП (наши заявки).
-        ledger_entries = await db.client_pp_ledger.find({
-            "client_id": cid, "pp_date": {"$gte": date_from, "$lte": date_to},
-        }, {"_id": 0}).sort("pp_date", 1).to_list(10000)
+        ledger_entries = [e for e in payments if date_from <= (e.get("pp_date") or "")[:10] <= date_to]
         left_rows = [
             {"date": _fmt(e.get("pp_date")), "doc": f"ПП № {e.get('pp_number', '')}", "sum": f"{float(e.get('amount') or 0):.2f}"}
             for e in ledger_entries
@@ -8525,6 +8576,10 @@ async def ping():
 from mailing import build_mailing_router, mailing_loop, set_notifier as _set_mailing_notifier
 api_router.include_router(build_mailing_router(db, _require_user, require_director))
 _set_mailing_notifier(_broadcast_a2info)  # ответы на рассылку → Telegram (А2 Инфо)
+
+# ====== Борта в управлении (managed_fleet.py) ======
+from managed_fleet import build_managed_fleet_router
+api_router.include_router(build_managed_fleet_router(db, require_director))
 
 _CORS_ORIGINS = [
     "https://crm-v2-khaki.vercel.app",
