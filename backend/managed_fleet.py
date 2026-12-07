@@ -2,7 +2,9 @@ import re
 import json
 import uuid
 from pymongo import ReturnDocument
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from zoneinfo import ZoneInfo
 from typing import Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import Response
@@ -66,19 +68,117 @@ def _f(v) -> float:
     except (ValueError, TypeError):
         return 0.0
 
+CURRENCIES = ("RUB", "BYN")
+METHODS = ("cash", "bank")
+
+
+def _currency(value):
+    if not isinstance(value, str) or value not in CURRENCIES:
+        raise HTTPException(422, "Выберите RUB или BYN")
+    return value
+
+
+def _minor(value):
+    try:
+        n = Decimal(str(value or 0))
+        return int((n * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)) if n.is_finite() else 0
+    except (InvalidOperation, ValueError):
+        return 0
+
+
+def _receipt_amount(value):
+    try:
+        n = Decimal(str(value))
+        if not n.is_finite() or not (0 < n <= 1_000_000_000) or n != n.quantize(Decimal("0.01")):
+            raise ValueError
+        return _minor(n)
+    except (InvalidOperation, ValueError):
+        raise HTTPException(422, "Введите положительную сумму, не больше двух знаков после запятой") from None
+
+
+def _valid_date(value):
+    if not value:
+        return datetime.now(ZoneInfo("Europe/Minsk")).date().isoformat()
+    try:
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() != value or parsed > datetime.now(ZoneInfo("Europe/Minsk")).date():
+            raise ValueError
+        return value
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Укажите дату фактического получения, не позже сегодняшней") from None
+
+
+def _commission_for_order(order, rate):
+    if order.get("is_my_load") is False:
+        return 0
+    try:
+        return _minor(Decimal(str(order.get("rate") or 0)) * Decimal(str(rate)) / 100)
+    except InvalidOperation:
+        return 0
+
+
+def _currency_totals(trip, orders, rate):
+    keys = ("total_freight", "my_freight", "vat_freight", "commission_amount", "cash_received", "bank_received")
+    totals = {c: dict.fromkeys(keys, 0) for c in CURRENCIES}
+    applied = dict.fromkeys(CURRENCIES, 0)
+    for o in orders:
+        currency = o.get("rate_currency", "RUB")
+        if currency not in totals:
+            continue
+        b = totals[currency]
+        freight = _minor(o.get("rate"))
+        b["total_freight"] += freight
+        if o.get("payment_type") == "vat":
+            b["vat_freight"] += freight
+        if o.get("is_my_load") is not False:
+            b["my_freight"] += freight
+            b["commission_amount"] += _commission_for_order(o, rate)
+        for receipt in o.get("commission_receipts") or []:
+            cur, method = receipt.get("currency"), receipt.get("method")
+            if receipt.get("voided_at") or cur not in totals or method not in METHODS:
+                continue
+            amount = receipt.get("amount_minor")
+            if not isinstance(amount, int) or amount <= 0:
+                continue
+            totals[cur][f"{method}_received"] += amount
+            if cur == currency:
+                applied[cur] += amount
+    for cur, vals in totals.items():
+        advance = max(0, _minor(trip.get("advances_amount"))) if cur == "RUB" else 0
+        vals["advances_amount"] = advance
+        vals["commission_paid_sum"] = vals["cash_received"] + vals["bank_received"]
+        # A legacy trip-wide flag has no per-order or per-method details.
+        # Keep its RUB balance closed without inventing receipts or applying it to BYN.
+        legacy_settled = cur == "RUB" and bool(trip.get("commission_paid"))
+        vals["commission_remaining"] = 0 if legacy_settled else max(0, vals["commission_amount"] - advance - applied[cur])
+        totals[cur] = {k: v / 100 for k, v in vals.items()}
+    return totals
+
+
+def _sum_currency_totals(trips):
+    result = {c: {} for c in CURRENCIES}
+    for t in trips:
+        groups = t.get("currency_totals") or {"RUB": {k: t.get(k, 0) for k in (
+            "total_freight", "my_freight", "vat_freight", "commission_amount", "commission_remaining",
+            "advances_amount", "commission_paid_sum", "cash_received", "bank_received")}}
+        for currency, totals in groups.items():
+            if currency not in result:
+                continue
+            for key, amount in totals.items():
+                if key == "commission_remaining" and currency == "RUB" and t.get("commission_paid"):
+                    amount = 0
+                result[currency][key] = result[currency].get(key, 0) + _minor(amount)
+    return {c: {k: v / 100 for k, v in group.items()} for c, group in result.items()}
+
+
 def _recalc_trip_dict(trip: dict, orders: list) -> dict:
     """Пересчёт финансовых показателей рейса."""
-    total_freight = sum(_f(o.get('rate')) for o in orders)
-    vat_freight = sum(_f(o.get('rate')) for o in orders if o.get('payment_type') == 'vat')
-    fuel_vat_plan = _f(trip.get('fuel_vat_plan', 115000.0))
-    fuel_vat_remaining = max(0.0, round(fuel_vat_plan - vat_freight, 2))
-    fuel_vat_completed = vat_freight >= fuel_vat_plan
-
-    my_freight = sum(_f(o.get('rate')) for o in orders if o.get('is_my_load', True))
     comm_rate = _f(trip.get('commission_rate') if trip.get('commission_rate') is not None else 8.0)
-    commission_amount = round(my_freight * (comm_rate / 100.0), 2)
-    advances_amount = _f(trip.get('advances_amount') or 0.0)
-    commission_remaining = max(0.0, round(commission_amount - advances_amount, 2))
+    totals = _currency_totals(trip, orders, comm_rate)
+    rub = totals["RUB"]
+    fuel_vat_plan = _f(trip.get('fuel_vat_plan', 115000.0))
+    fuel_vat_remaining = max(0.0, round(fuel_vat_plan - rub["vat_freight"], 2))
+    fuel_vat_completed = rub["vat_freight"] >= fuel_vat_plan
 
     load_dates = [o['load_date'] for o in orders if o.get('load_date')]
     unload_dates = [o['unload_date'] for o in orders if o.get('unload_date')]
@@ -91,16 +191,12 @@ def _recalc_trip_dict(trip: dict, orders: list) -> dict:
             routes = f"{first_from} → {last_to}".strip(" →")
 
     return {
-        'total_freight': round(total_freight, 2),
-        'vat_freight': round(vat_freight, 2),
+        **rub,
+        'currency_totals': totals,
         'fuel_vat_plan': fuel_vat_plan,
         'fuel_vat_remaining': fuel_vat_remaining,
         'fuel_vat_completed': fuel_vat_completed,
-        'my_freight': round(my_freight, 2),
         'commission_rate': comm_rate,
-        'commission_amount': commission_amount,
-        'advances_amount': advances_amount,
-        'commission_remaining': commission_remaining,
         'commission_paid': bool(trip.get('commission_paid', False)),
         'orders_count': len(orders),
         'first_load_date': min(load_dates) if load_dates else '',
@@ -138,27 +234,20 @@ def build_managed_fleet_router(db, require_user):
             if not cur_month or _trip_ref_date(t)[:7] == cur_month
         ]
 
-        total_freight = sum(_f(t.get("total_freight")) for t in trips)
-        my_freight = sum(_f(t.get("my_freight")) for t in trips)
-        vat_freight = sum(_f(t.get("vat_freight")) for t in trips)
-        commission_amount = sum(_f(t.get("commission_amount")) for t in trips)
-        advances_amount = sum(_f(t.get("advances_amount")) for t in trips)
-        commission_remaining = sum(
-            _f(t.get("commission_remaining"))
-            for t in trips
-            if not t.get("commission_paid")
-        )
-        commission_paid_sum = max(0.0, round(commission_amount - commission_remaining, 2))
+        sums = _sum_currency_totals(trips)
+        rub = sums["RUB"]
         active_count = sum(1 for t in trips if t.get("status") != "closed")
         closed_count = sum(1 for t in trips if t.get("status") == "closed")
         vat_completed_count = sum(1 for t in trips if t.get("fuel_vat_completed"))
 
         # Помесячная статистика для графика (по всем месяцам по порядку)
         by_month_map = {}
+        trips_by_month = {}
         for t in all_trips:
             m_key = _trip_ref_date(t)[:7]
             if not m_key:
                 continue
+            trips_by_month.setdefault(m_key, []).append(t)
             bucket = by_month_map.setdefault(m_key, {
                 "month": m_key,
                 "commission_amount": 0.0,
@@ -172,19 +261,17 @@ def build_managed_fleet_router(db, require_user):
             bucket["my_freight"] = round(bucket["my_freight"] + _f(t.get("my_freight")), 2)
             bucket["vat_freight"] = round(bucket["vat_freight"] + _f(t.get("vat_freight")), 2)
             bucket["trips_count"] += 1
-        by_month = [by_month_map[k] for k in sorted(by_month_map.keys())]
+        by_month = [{**by_month_map[k], "currency_totals": _sum_currency_totals(trips_by_month[k])}
+                    for k in sorted(by_month_map.keys())]
 
         return {
             "month": cur_month,
             "months": months,
             "by_month": by_month,
-            "total_freight": round(total_freight, 2),
-            "my_freight": round(my_freight, 2),
-            "vat_freight": round(vat_freight, 2),
-            "commission_amount": round(commission_amount, 2),
-            "advances_amount": round(advances_amount, 2),
-            "commission_remaining": round(commission_remaining, 2),
-            "commission_paid_sum": round(commission_paid_sum, 2),
+            **{key: rub.get(key, 0) for key in ("total_freight", "my_freight", "vat_freight",
+                                                "commission_amount", "advances_amount",
+                                                "commission_remaining", "commission_paid_sum")},
+            "currency_totals": sums,
             "trips_count": len(trips),
             "active_count": active_count,
             "closed_count": closed_count,
@@ -255,6 +342,8 @@ def build_managed_fleet_router(db, require_user):
         orders = await db.managed_orders.find({"trip_id": trip_id}, ORDER_PUBLIC_FIELDS).sort("load_date", 1).to_list(500)
         calc = _recalc_trip_dict(trip, orders)
         trip.update(calc)
+        for order in orders:
+            order["commission_expected_minor"] = _commission_for_order(order, calc["commission_rate"])
         return {
             "trip": trip,
             "orders": orders,
@@ -292,6 +381,7 @@ def build_managed_fleet_router(db, require_user):
     @router.post("/trips/{trip_id}/orders")
     async def create_order(trip_id: str, request: Request, user: dict = Depends(require_user)):
         payload, attachment = await _order_input(request)
+        rate_currency = _currency(payload.get("rate_currency", "RUB"))
         active_trip = {"id": trip_id, "deleted": {"$ne": True}}
         trip = await db.managed_trips.find_one(active_trip, {"_id": 0})
         if not trip:
@@ -334,6 +424,7 @@ def build_managed_fleet_router(db, require_user):
             "weight_tons": _f(payload.get("weight_tons")),
             "volume_m3": _f(payload.get("volume_m3")),
             "rate": _f(payload.get("rate")),
+            "rate_currency": rate_currency,
             "payment_type": "vat" if payload.get("payment_type") == "vat" else "cash",
             "payment_terms": (payload.get("payment_terms") or "").strip(),
             "is_my_load": bool(payload.get("is_my_load", True)),
@@ -373,6 +464,8 @@ def build_managed_fleet_router(db, require_user):
         for k in ("weight_tons", "volume_m3", "rate"):
             if k in payload:
                 upd[k] = _f(payload[k])
+        if "rate_currency" in payload:
+            upd["rate_currency"] = _currency(payload["rate_currency"])
         if "payment_type" in payload:
             upd["payment_type"] = "vat" if payload["payment_type"] == "vat" else "cash"
         if "is_my_load" in payload:
@@ -383,6 +476,61 @@ def build_managed_fleet_router(db, require_user):
             await _recalc_managed_trip(order["trip_id"])
 
         return await db.managed_orders.find_one({"id": order_id}, ORDER_PUBLIC_FIELDS)
+
+    async def _commission_order(order_id):
+        order = await db.managed_orders.find_one({"id": order_id}, ORDER_PUBLIC_FIELDS)
+        if not order:
+            raise HTTPException(404, "Заявка не найдена")
+        trip = await db.managed_trips.find_one(
+            {"id": order["trip_id"], "deleted": {"$ne": True}}, {"_id": 0, "commission_rate": 1}
+        )
+        if trip is None:
+            raise HTTPException(404, "Заявка не найдена")
+        rate = trip.get("commission_rate")
+        order["commission_expected_minor"] = _commission_for_order(order, 8 if rate is None else rate)
+        return order
+
+    @router.post("/orders/{order_id}/commission-receipts")
+    async def add_commission_receipt(order_id: str, payload: dict = Body(...), user: dict = Depends(require_user)):
+        order = await _commission_order(order_id)
+        if order.get("is_my_load") is False:
+            raise HTTPException(422, "Комиссия отмечается только для своей загрузки")
+        try:
+            receipt_id = str(uuid.UUID(str(payload.get("id"))))
+        except (ValueError, AttributeError):
+            raise HTTPException(422, "Некорректный номер поступления") from None
+        method = payload.get("method")
+        if method not in METHODS:
+            raise HTTPException(422, "Выберите наличные или перевод на счёт")
+        receipt = {
+            "id": receipt_id, "method": method,
+            "currency": _currency(payload.get("currency")),
+            "amount_minor": _receipt_amount(payload.get("amount")),
+            "received_date": _valid_date(payload.get("received_date")),
+            "created_at": now_iso(), "created_by": user.get("id", ""),
+        }
+        await db.managed_orders.update_one(
+            {"id": order_id, "is_my_load": {"$ne": False}, "commission_receipts.id": {"$ne": receipt_id}},
+            {"$push": {"commission_receipts": receipt}},
+        )
+        result = await _commission_order(order_id)
+        existing = next((p for p in result.get("commission_receipts", []) if p.get("id") == receipt_id), None)
+        if not existing or any(existing.get(k) != receipt[k] for k in ("method", "currency", "amount_minor", "received_date")):
+            raise HTTPException(409, "Не удалось записать поступление. Обновите заявку.")
+        await _recalc_managed_trip(order["trip_id"])
+        return result
+
+    @router.delete("/orders/{order_id}/commission-receipts/{receipt_id}")
+    async def void_commission_receipt(order_id: str, receipt_id: str, user: dict = Depends(require_user)):
+        order = await _commission_order(order_id)
+        if not any(p.get("id") == receipt_id for p in order.get("commission_receipts", [])):
+            raise HTTPException(404, "Поступление не найдено")
+        await db.managed_orders.update_one(
+            {"id": order_id, "commission_receipts": {"$elemMatch": {"id": receipt_id, "voided_at": {"$exists": False}}}},
+            {"$set": {"commission_receipts.$.voided_at": now_iso(), "commission_receipts.$.voided_by": user.get("id", "")}},
+        )
+        await _recalc_managed_trip(order["trip_id"])
+        return await _commission_order(order_id)
 
     @router.get("/orders/{order_id}/file")
     async def download_order_file(order_id: str, user: dict = Depends(require_user)):
