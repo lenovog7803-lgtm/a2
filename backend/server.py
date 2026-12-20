@@ -6043,6 +6043,27 @@ async def get_user_leads(user_id: str, current_user: dict = Depends(require_dire
 
 
 # ====== Documents generation ======
+@api_router.get("/orders/{order_id}/client-print")
+async def print_client_packet(order_id: str):
+    import asyncio
+    from fastapi.responses import Response
+    from client_print import client_packet
+
+    order = await db.orders.find_one({"id": order_id}, {"doc_url_client": 1, "doc_url_act": 1})
+    if not order:
+        raise HTTPException(404, "Заявка не найдена")
+    try:
+        data = await asyncio.to_thread(client_packet, order)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, "Не удалось получить заявку и акт из Google Docs") from exc
+    return Response(data, media_type="application/pdf", headers={
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": 'inline; filename="client.pdf"',
+    })
+
+
 @api_router.post("/orders/{order_id}/docs/{kind}")
 async def generate_order_doc(order_id: str, kind: str, regenerate: bool = False):
     """Сгенерировать (или перегенерировать) документ для заявки.

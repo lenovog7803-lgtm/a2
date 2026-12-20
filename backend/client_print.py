@@ -1,0 +1,38 @@
+"""Generate disposable paper copies of the two public Google Docs."""
+import re
+from io import BytesIO
+
+import requests
+from pypdf import PdfReader, PdfWriter
+
+
+def export_pdf(url):
+    match = re.match(r'https://docs\.google\.com/document/(?:u/\d+/)?d/([\w-]+)(?:[/?#]|$)', url or '')
+    if not match:
+        raise ValueError('Сначала создайте заявку-договор и акт для клиента')
+    # Never use the owner's OAuth credentials for user-editable URLs.
+    response = requests.get(
+        f'https://docs.google.com/document/d/{match[1]}/export?format=pdf',
+        timeout=(5, 25),
+    )
+    response.raise_for_status()
+    if not response.content.startswith(b'%PDF'):
+        raise ValueError('Проверьте доступ по ссылке к заявке и акту')
+    return response.content
+
+
+def client_packet(order):
+    writer = PdfWriter()
+    for field in ('doc_url_client', 'doc_url_act'):
+        reader = PdfReader(BytesIO(export_pdf(order.get(field))))
+        if not reader.pages or not any(p.extract_text().strip() for p in reader.pages):
+            raise ValueError('Для печати нужны текстовые документы Google')
+        for page in reader.pages:
+            writer.add_page(page, excluded_keys=['/Annots'])
+    # Signature and seal in the CRM templates are raster images.
+    writer.remove_images()
+    if any(len(page.images) for page in writer.pages):
+        raise ValueError('Не удалось убрать изображения из документов')
+    result = BytesIO()
+    writer.write(result)
+    return result.getvalue()
