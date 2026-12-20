@@ -5,7 +5,8 @@ from hashlib import sha256
 from base64 import b64decode
 from googleapiclient.http import MediaIoBaseUpload
 from docs_gen import TEMPLATES, get_generator
-from client_print import document_id
+from client_print import document_id, HEADER, STAMPS
+from struct import unpack
 
 DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 DOC = 'application/vnd.google-apps.document'
@@ -17,7 +18,14 @@ def clean_copy(data):
     out = BytesIO()
     with ZipFile(BytesIO(data)) as original, ZipFile(out, 'w', ZIP_DEFLATED) as result:
         for path in original.namelist():
-            result.writestr(path, BLANK if path.startswith(('word/media/', 'docProps/thumbnail')) else original.read(path))
+            content = original.read(path)
+            if path.startswith('word/media/') and not path.endswith('/'):
+                size = unpack('>II', content[16:24]) if content.startswith(b'\x89PNG') and len(content) >= 24 else None
+                if size in STAMPS:
+                    content = BLANK
+                elif size not in HEADER:
+                    raise ValueError('Неизвестный рисунок в шаблоне. Проверьте печать и подпись.')
+            result.writestr(path, content)
     out.seek(0)
     return out
 
@@ -35,7 +43,7 @@ def save_copies(order, token):
         key = sha256((order['id'] + ':' + kind).encode()).hexdigest()
         found = files.list(q=f"'{folder}' in parents and trashed=false and appProperties has {{ key='printKey' and value='{key}' }}",
                            fields='files(id,appProperties)', supportsAllDrives=True, includeItemsFromAllDrives=True).execute()['files']
-        props = {'printKey': key, 'revision': source + ':' + str(meta['version'])}
+        props = {'printKey': key, 'revision': 'letterhead-v2:' + source + ':' + str(meta['version'])}
         if found and found[0]['appProperties'].get('revision') == props['revision']:
             continue
         data = files.export(fileId=source, mimeType=DOCX).execute()

@@ -4,6 +4,34 @@ from io import BytesIO
 
 import requests
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import DictionaryObject, NameObject
+
+# Original pixel sizes of the two A2 header assets and combined seal/signature.
+HEADER = {(799, 312), (2000, 498)}
+STAMPS = {(281, 242), (304, 287)}
+
+
+def strip_stamp(page):
+    resources = page['/Resources']
+    objects = resources.get('/XObject', {})
+    stamps = set()
+    for name, ref in objects.items():
+        obj = ref.get_object()
+        size = (obj.get('/Width'), obj.get('/Height'))
+        if size in STAMPS:
+            stamps.add(name)
+        elif size not in HEADER:
+            raise ValueError('Изменился шаблон документа. Проверьте печать и подпись.')
+    if not stamps:
+        return
+    # Keep vector strokes and fills (including the table grid) untouched.
+    stream = page.get_contents()
+    stream.operations = [(args, op) for args, op in stream.operations
+                         if not (op == b'Do' and args[0] in stamps)]
+    page.replace_contents(stream)
+    clean = DictionaryObject(resources)
+    clean[NameObject('/XObject')] = DictionaryObject({k:v for k,v in objects.items() if k not in stamps})
+    page[NameObject('/Resources')] = clean
 
 
 def document_id(url):
@@ -34,11 +62,7 @@ def client_packet(order):
         if not pages:
             raise ValueError('Для печати нужны текстовые документы Google')
         for page in pages:
-            writer.add_page(page, excluded_keys=['/Annots'])
-    # Signature and seal in the CRM templates are raster images.
-    writer.remove_images()
-    if any(len(page.images) for page in writer.pages):
-        raise ValueError('Не удалось убрать изображения из документов')
+            strip_stamp(writer.add_page(page, excluded_keys=['/Annots']))
     # Two collated sets, even when the browser prints a single copy.
     single = BytesIO()
     writer.write(single)
