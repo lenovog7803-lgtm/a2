@@ -33,6 +33,12 @@ def client_packet(order):
     writer.remove_images()
     if any(len(page.images) for page in writer.pages):
         raise ValueError('Не удалось убрать изображения из документов')
+    # Two collated sets, even when the browser prints a single copy.
+    single = BytesIO()
+    writer.write(single)
+    writer = PdfWriter()
+    for _ in range(2):
+        writer.append(PdfReader(BytesIO(single.getvalue())))
     result = BytesIO()
     writer.write(result)
     return result.getvalue()
