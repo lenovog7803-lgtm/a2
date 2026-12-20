@@ -6043,6 +6043,24 @@ async def get_user_leads(user_id: str, current_user: dict = Depends(require_dire
 
 
 # ====== Documents generation ======
+@api_router.post("/orders/{order_id}/client-print")
+async def prepare_client_print(order_id: str):
+    import asyncio
+    from print_copies import save_copies
+    order = await db.orders.find_one({"id": order_id}, {"id": 1, "order_number": 1, "doc_url_client": 1, "doc_url_act": 1})
+    if not order:
+        raise HTTPException(404, "Заявка не найдена")
+    token = await db.oauth_tokens.find_one({"_id": "google"}, {"_id": 0})
+    try:
+        await asyncio.to_thread(save_copies, order, token)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Client print copies failed")
+        raise HTTPException(502, "Не удалось сохранить копии без печати. Проверьте подключение Google Диска.") from exc
+    return await print_client_packet(order_id)
+
+
 @api_router.get("/orders/{order_id}/client-print")
 async def print_client_packet(order_id: str):
     import asyncio

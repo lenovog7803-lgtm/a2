@@ -6,13 +6,17 @@ import requests
 from pypdf import PdfReader, PdfWriter
 
 
-def export_pdf(url):
+def document_id(url):
     match = re.match(r'https://docs\.google\.com/document/(?:u/\d+/)?d/([\w-]+)(?:[/?#]|$)', url or '')
     if not match:
         raise ValueError('Сначала создайте заявку-договор и акт для клиента')
+    return match[1]
+
+
+def export_pdf(url):
     # Never use the owner's OAuth credentials for user-editable URLs.
     response = requests.get(
-        f'https://docs.google.com/document/d/{match[1]}/export?format=pdf',
+        f'https://docs.google.com/document/d/{document_id(url)}/export?format=pdf',
         timeout=(5, 25),
     )
     response.raise_for_status()
@@ -25,9 +29,11 @@ def client_packet(order):
     writer = PdfWriter()
     for field in ('doc_url_client', 'doc_url_act'):
         reader = PdfReader(BytesIO(export_pdf(order.get(field))))
-        if not reader.pages or not any(p.extract_text().strip() for p in reader.pages):
+        pages = [p for p in reader.pages if re.search(r'[a-zа-яё]{2}', p.extract_text(), re.I)
+                 and not re.fullmatch(r'\s*(?:стр(?:аница)?\.?\s*)?\d+(?:\s*(?:из|/)\s*\d+)?\s*', p.extract_text(), re.I)]
+        if not pages:
             raise ValueError('Для печати нужны текстовые документы Google')
-        for page in reader.pages:
+        for page in pages:
             writer.add_page(page, excluded_keys=['/Annots'])
     # Signature and seal in the CRM templates are raster images.
     writer.remove_images()
