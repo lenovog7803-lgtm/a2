@@ -5220,6 +5220,8 @@ async def export_kudir(year: int, quarter: Optional[int] = None, token: Optional
     import openpyxl
     from io import BytesIO
     from fastapi.responses import StreamingResponse
+    from math import isfinite
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     from kudir_template import build_header, build_table_head, style_data_row, border_all, f as font_fn, left_bottom, set_widths
 
     quarters = [quarter] if quarter else [1, 2, 3, 4]
@@ -5249,11 +5251,25 @@ async def export_kudir(year: int, quarter: Optional[int] = None, token: Optional
         for e in entries:
             style_data_row(ws, row)
             ws[f"B{row}"] = fmt_date_ru(e['entry_date'])
-            ws[f"C{row}"] = e['document_ref']
-            ws[f"D{row}"] = e['content']
-            if e.get('income_amount') is not None:
-                ws[f"E{row}"] = round(e['income_amount'], 2)
-            ws[f"L{row}"] = e.get('note', '')
+            # Manually added entries may omit any field except the date.
+            for col, field in (('C', 'document_ref'), ('D', 'content'), ('L', 'note')):
+                cell = ws[f"{col}{row}"]
+                cell.value = ILLEGAL_CHARACTERS_RE.sub('', str(e.get(field) or ''))
+                cell.data_type = 's'
+            for col, field in zip('EFGHIJK', (
+                'income_amount', 'tax_from_revenue', 'exempt_income', 'other_income',
+                'expense_period', 'expense_norm', 'expense_other',
+            )):
+                value = e.get(field)
+                if value is None or value == '':
+                    continue
+                try:
+                    amount = float(''.join(str(value).split()).replace(',', '.'))
+                    if not isfinite(amount):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise HTTPException(422, f"Проверьте сумму за {e['entry_date']} в графе {ord(col) - 65}")
+                ws[f"{col}{row}"] = round(amount, 2)
             row += 1
         quarter_end_row = row - 1
 
