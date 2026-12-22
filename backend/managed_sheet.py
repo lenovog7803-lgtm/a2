@@ -81,9 +81,25 @@ def changes(rows, current):
 
 
 def sync(token, rows):
-    from googleapiclient.discovery import build
     from oauth_google import make_user_credentials
     creds, _ = make_user_credentials(token)
+    try:
+        return write_rows(creds, rows)
+    except Exception as exc:
+        if getattr(exc, 'status_code', 0) not in (403,404):
+            raise
+        # The CRM Sheets bot can write only if the owner shared this file.
+        from google.oauth2.service_account import Credentials
+        from load_credentials import get_credentials_path
+        bot = Credentials.from_service_account_file(get_credentials_path(),
+            scopes=['https://www.googleapis.com/auth/spreadsheets'])
+        if bot.service_account_email != 'crm-bot@a2group-crm.iam.gserviceaccount.com':
+            raise
+        return write_rows(bot, rows)
+
+
+def write_rows(creds, rows):
+    from googleapiclient.discovery import build
     api = build('sheets', 'v4', credentials=creds, cache_discovery=False).spreadsheets()
     current = api.values().get(spreadsheetId=SHEET, range="'Рейсы'!A:X",
                                valueRenderOption='UNFORMATTED_VALUE').execute().get('values', [])
