@@ -1644,6 +1644,8 @@ async def _deferred_init():
         # локальный просмотр против рабочей базы: без рассылки, бэкапов и напоминаний, иначе всё уйдёт дважды
         logging.getLogger(__name__).info("NO_BACKGROUND=1 — фоновые задачи не запущены")
         return
+    from managed_sheet import run as run_managed_sheet
+    asyncio.create_task(run_managed_sheet(db))
     asyncio.create_task(_backup_loop())
     asyncio.create_task(_startup_backup())
     # Корзина больше не чистится сама через 30 дней — удалённое лежит, пока директор

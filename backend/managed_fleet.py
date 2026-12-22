@@ -206,6 +206,7 @@ def _recalc_trip_dict(trip: dict, orders: list) -> dict:
 
 
 def build_managed_fleet_router(db, require_user):
+    from managed_sheet import changed
     router = APIRouter(prefix="/managed", tags=["managed_fleet"])
 
     async def _recalc_managed_trip(trip_id: str):
@@ -215,6 +216,7 @@ def build_managed_fleet_router(db, require_user):
         orders = await db.managed_orders.find({"trip_id": trip_id}, ORDER_PUBLIC_FIELDS).to_list(1000)
         calc = _recalc_trip_dict(trip, orders)
         await db.managed_trips.update_one({"id": trip_id}, {"$set": calc})
+        changed.set()
 
     @router.get("/dashboard")
     async def get_dashboard(month: str = "", user: dict = Depends(require_user)):
@@ -331,6 +333,7 @@ def build_managed_fleet_router(db, require_user):
         trip.update(calc)
 
         await db.managed_trips.insert_one(dict(trip))
+        changed.set()
         trip.pop("_id", None)
         return trip
 
@@ -376,6 +379,7 @@ def build_managed_fleet_router(db, require_user):
     @router.delete("/trips/{trip_id}")
     async def delete_trip(trip_id: str, user: dict = Depends(require_user)):
         await db.managed_trips.update_one({"id": trip_id}, {"$set": {"deleted": True}})
+        changed.set()
         return {"ok": True}
 
     @router.post("/trips/{trip_id}/orders")
@@ -410,6 +414,8 @@ def build_managed_fleet_router(db, require_user):
             "client_order_number": (payload.get("client_order_number") or "").strip(),
             "direction": payload.get("direction") or "forward",
             "client_name": (payload.get("client_name") or "").strip(),
+            "client_contact": str(payload.get("client_contact") or "").strip()[:180],
+            "client_email": str(payload.get("client_email") or "").strip()[:254],
             "client_phone": str(payload.get("client_phone") or "").strip()[:80],
             "pickup_phone": str(payload.get("pickup_phone") or "").strip()[:80],
             "delivery_phone": str(payload.get("delivery_phone") or "").strip()[:80],
@@ -457,6 +463,9 @@ def build_managed_fleet_router(db, require_user):
         for key in ("client_phone", "pickup_phone", "delivery_phone"):
             if key in payload:
                 upd[key] = str(payload[key] or "").strip()[:80]
+        for key, limit in (("client_contact", 180), ("client_email", 254)):
+            if key in payload:
+                upd[key] = str(payload[key] or "").strip()[:limit]
         upd.update(attachment)
         for k in ("direction", "client_order_number", "client_name", "cargo_owner", "route_from", "address_from", "route_to", "address_to", "load_date", "unload_date", "cargo", "payment_terms", "notes", "status"):
             if k in payload:
