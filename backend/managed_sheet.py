@@ -1,11 +1,13 @@
 """One-way managed trip register. Never import sheet cells into the CRM."""
 import asyncio
 import logging
+import re
 from datetime import date
 
 SHEET = '1qtuq4IZfyWlcT4G_o__xfLLbd7Yd4x8zaej6otoP5rc'
-HEADERS = ["Рейс","№ заявки","Загрузка","Выгрузка","Откуда","Куда","Ставка","Валюта","Заказчик","Контактное лицо","Телефон","Электронная почта","Адрес загрузки","Адрес выгрузки","Направление","Машина","№ у клиента","Условия оплаты","Тел. загрузки","Тел. выгрузки","Груз","Статус","ID CRM"]
+HEADERS = ["Рейс","№ заявки","Загрузка","Выгрузка","Откуда","Куда","Ставка","Валюта","Заказчик","Контактное лицо","Телефон","Электронная почта","Адрес загрузки","Адрес выгрузки","Направление","Машина","№ у клиента","Форма оплаты","Условия оплаты","Тел. загрузки","Тел. выгрузки","Груз","Статус","ID CRM"]
 changed = asyncio.Event()
+state = 'starting'
 log = logging.getLogger(__name__)
 
 
@@ -14,6 +16,21 @@ def serial(value):
         return (date.fromisoformat(str(value)[:10]) - date(1899, 12, 30)).days
     except ValueError:
         return str(value or '')
+
+
+def payment_form(order):
+    if not order:
+        return ''
+    if order.get('payment_type') == 'vat':
+        return 'Безнал с НДС'
+    terms = str(order.get('payment_terms') or '').lower()
+    bank = re.search(r'безнал|на (?:расч[её]тный сч[её]т|р/с)|банковским переводом', terms)
+    cash = re.search(r'\bнал(?:ичн[а-яё]*)?\b', terms)
+    if bank and not cash:
+        return 'Безнал без НДС' if order.get('payment_type') == 'cash' else 'Безнал'
+    if cash and not bank:
+        return 'Наличные'
+    return 'Нал / без НДС' if order.get('payment_type') == 'cash' else 'Уточнить'
 
 
 def records(trips, orders):
@@ -33,7 +50,7 @@ def records(trips, orders):
                    o.get('client_contact'), o.get('client_phone'), o.get('client_email'),
                    o.get('address_from'), o.get('address_to'),
                    ('Обратка' if o.get('direction') == 'backward' else 'Прямой') if o else '',
-                   t.get('truck_plate'), o.get('client_order_number'), o.get('payment_terms'),
+                   t.get('truck_plate'), o.get('client_order_number'), payment_form(o), o.get('payment_terms'),
                    o.get('pickup_phone'), o.get('delivery_phone'), o.get('cargo'), status,
                    'crm:' + tid + ':' + o.get('id', '')]
             yield ['' if v is None else v for v in row]
@@ -42,8 +59,8 @@ def records(trips, orders):
 def changes(rows, current):
     if not current or current[0] != HEADERS:
         raise ValueError('Unexpected register headers')
-    by_id = {r[22]: i for i, r in enumerate(current, 1)
-             if len(r) >= 23 and str(r[22]).startswith('crm:')}
+    by_id = {r[23]: i for i, r in enumerate(current, 1)
+             if len(r) >= 24 and str(r[23]).startswith('crm:')}
     last = len(current)
     result = []
     for row in rows:
@@ -54,12 +71,12 @@ def changes(rows, current):
         if not index:
             last += 1
             index = last
-        elif current[index-1][:23] == row:
+        elif current[index-1][:24] == row:
             continue
-        result.append({'range': f"'Рейсы'!A{index}:W{index}", 'values': [row]})
+        result.append({'range': f"'Рейсы'!A{index}:X{index}", 'values': [row]})
     for index in by_id.values():
-        if current[index-1][21] != 'Удалено':
-            result.append({'range': f"'Рейсы'!V{index}", 'values': [['Удалено']]})
+        if current[index-1][22] != 'Удалено':
+            result.append({'range': f"'Рейсы'!W{index}", 'values': [['Удалено']]})
     return result, last
 
 
@@ -68,7 +85,7 @@ def sync(token, rows):
     from oauth_google import make_user_credentials
     creds, _ = make_user_credentials(token)
     api = build('sheets', 'v4', credentials=creds, cache_discovery=False).spreadsheets()
-    current = api.values().get(spreadsheetId=SHEET, range="'Рейсы'!A:W",
+    current = api.values().get(spreadsheetId=SHEET, range="'Рейсы'!A:X",
                                valueRenderOption='UNFORMATTED_VALUE').execute().get('values', [])
     edits, last = changes(rows, current)
     if not edits:
@@ -84,6 +101,7 @@ def sync(token, rows):
 
 
 async def run(db):
+    global state
     previous = None
     while True:
         changed.clear()
@@ -98,9 +116,12 @@ async def run(db):
                 if token:
                     await asyncio.to_thread(sync, token, rows)
                     previous = rows
+                    state = "ready"
                 else:
+                    state = "not_connected"
                     delay = 60
         except Exception as exc:
+            state = {403: 'forbidden', 404: 'not_found', 401: 'auth'}.get(getattr(exc, 'status_code', 0), 'retrying')
             log.warning('Managed register sync failed: %s (%s)', type(exc).__name__, getattr(exc, 'status_code', ''))
             delay = 30
         try:

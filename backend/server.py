@@ -8657,7 +8657,8 @@ app.include_router(api_router)
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    import managed_sheet
+    return {"ok": True, "trip_register": managed_sheet.state}
 
 if __name__ == "__main__":
     import uvicorn

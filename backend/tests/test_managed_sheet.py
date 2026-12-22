@@ -12,7 +12,14 @@ def test_trip_then_order_and_update():
     assert changes(rows, [HEADERS,row])[1] == 3
     assert not changes(rows,[HEADERS,*rows])[0]
     edits,_ = changes([rows[1]], [HEADERS,*rows])
-    assert edits[0]['range'].endswith('V2')
+    assert edits[0]['range'].endswith('W2')
     orders[1]['rate']=500
     edits,_ = changes(list(records(t,orders)), [HEADERS,*reversed(rows)])
-    assert len(edits)==1 and edits[0]['range'].endswith('A2:W2')
+    assert len(edits)==1 and edits[0]['range'].endswith('A2:X2')
+
+def test_payment():
+    from managed_sheet import payment_form
+    assert payment_form({'payment_type':'vat'}) == 'Безнал с НДС'
+    assert payment_form({'payment_type':'cash','payment_terms':'безнал по оригиналам'}) == 'Безнал без НДС'
+    assert payment_form({'payment_type':'cash','payment_terms':'наличными'}) == 'Наличные'
+    assert payment_form({'payment_type':'cash'}) == 'Нал / без НДС'
